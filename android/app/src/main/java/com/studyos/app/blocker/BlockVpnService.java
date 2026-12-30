@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -43,8 +44,10 @@ public class BlockVpnService extends VpnService {
     private static final String[] FALLBACK_DNS = {"1.1.1.1", "8.8.8.8", "9.9.9.9"};
     private static final String CHANNEL_ID = "studyos_website_blocker";
     private static final int NOTIFICATION_ID = 1002;
+    private static final long BLOCK_EVENT_COOLDOWN_MS = 30_000L;
     private static final AtomicBoolean running = new AtomicBoolean(false);
 
+    private final ConcurrentHashMap<String, Long> lastBlockedEmit = new ConcurrentHashMap<>();
     private ParcelFileDescriptor tunFd;
     private Thread thread;
     private volatile boolean stopThread;
@@ -164,9 +167,15 @@ public class BlockVpnService extends VpnService {
 
         byte[] query = Arrays.copyOfRange(packet, ipHeaderLength + 8, ipHeaderLength + udpLength);
         String domain = DnsParser.readName(query, query.length);
-        byte[] response = isBlocked(domain, BlockerPrefs.dnsDomains(this))
-                ? DnsParser.blockedResponse(query)
-                : forward(query);
+        BlockerPrefs prefs = BlockerPrefs.get(this);
+        BlockerRule matchedRule = prefs.blockedRuleForDomain(domain);
+        byte[] response;
+        if (matchedRule != null) {
+            recordBlockedDns(prefs, matchedRule, domain);
+            response = DnsParser.blockedResponse(query);
+        } else {
+            response = forward(query);
+        }
         if (response == null || response.length == 0) return;
 
         byte[] reply = buildUdpReply(packet, ipHeaderLength, response);
@@ -174,6 +183,23 @@ public class BlockVpnService extends VpnService {
             output.write(reply);
             output.flush();
         }
+    }
+
+    private void recordBlockedDns(BlockerPrefs prefs, BlockerRule rule, String domain) {
+        String key = (rule.id != null && !rule.id.isEmpty())
+                ? rule.id
+                : BlockerPrefs.normalizeDomain(domain);
+        long now = System.currentTimeMillis();
+        Long last = lastBlockedEmit.get(key);
+        if (last != null && now - last < BLOCK_EVENT_COOLDOWN_MS) return;
+        lastBlockedEmit.put(key, now);
+        prefs.incrementBlockedCount();
+        String name = (rule.name != null && !rule.name.isEmpty()) ? rule.name : domain;
+        String reason = prefs.getFocusMode() ? "focus" : "limit";
+        BlockerEngine.getInstance(this).notifyBlocked(
+                rule.id == null ? "" : rule.id,
+                name,
+                reason);
     }
 
     private byte[] forward(byte[] query) {
@@ -232,16 +258,6 @@ public class BlockVpnService extends VpnService {
         // Never send a request back to the virtual VPN resolver.
         resolvers.removeIf(address -> TUN_ADDR.equals(address.getHostAddress()));
         return new ArrayList<>(resolvers);
-    }
-
-    private boolean isBlocked(String domain, List<String> blocked) {
-        String dn = domain == null ? "" : domain.trim().toLowerCase(Locale.US);
-        if (dn.isEmpty()) return false;
-        for (String b : blocked) {
-            String bn = b.trim().toLowerCase(Locale.US);
-            if (!bn.isEmpty() && (dn.equals(bn) || dn.endsWith("." + bn))) return true;
-        }
-        return false;
     }
 
     private byte[] buildUdpReply(byte[] request, int requestHeaderLength, byte[] dns) {

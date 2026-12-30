@@ -31,13 +31,41 @@ export interface BlockerPlatformStatus {
   /** permissions granted (usage access / admin) */
   permissionsGranted: boolean;
   tracking: boolean;
+  vpnRunning?: boolean;
+  focusMode?: boolean;
+  blockedToday?: number;
 }
 
 const RULES_KEY = "studyos_blocker_rules_v1";
 const USAGE_KEY = "studyos_blocker_usage_v1";
+const BLOCKED_COUNT_KEY = "studyos_blocker_blocked_v1";
+const HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function todayKey() {
+  return new Date().toISOString().slice(0, 10);
+}
 
 export function uid(prefix = "") {
   return prefix + Math.random().toString(36).slice(2, 9);
+}
+
+/** Normalize a URL or domain into a clean lowercase bare hostname (or "" if invalid). */
+export function normalizeSiteDomain(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
+    .split(/[/?#]/, 1)[0]
+    .replace(/:\d+$/, "")
+    .replace(/^\.+|\.+$/g, "")
+    .replace(/^www\./, "");
+  return cleaned && HOSTNAME_RE.test(cleaned) ? cleaned : "";
+}
+
+/** Normalize an app process/package target (strips trailing .exe on Windows). */
+export function normalizeAppTarget(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.exe$/i, "");
 }
 
 /* ------------------------------ persistence ------------------------------ */
@@ -83,9 +111,36 @@ export function saveUsageLocal(usage: UsageMap) {
   try {
     localStorage.setItem(
       USAGE_KEY,
-      JSON.stringify({ date: new Date().toISOString().slice(0, 10), usage }),
+      JSON.stringify({ date: todayKey(), usage }),
     );
   } catch {}
+}
+
+export function loadBlockedCountLocal(): number {
+  try {
+    const raw = localStorage.getItem(BLOCKED_COUNT_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    if (parsed.date !== todayKey()) return 0;
+    return Number.isFinite(parsed.count) ? Math.max(0, Math.floor(parsed.count)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveBlockedCountLocal(count: number) {
+  try {
+    localStorage.setItem(
+      BLOCKED_COUNT_KEY,
+      JSON.stringify({ date: todayKey(), count: Math.max(0, Math.floor(count)) }),
+    );
+  } catch {}
+}
+
+export function incrementBlockedCountLocal(): number {
+  const next = loadBlockedCountLocal() + 1;
+  saveBlockedCountLocal(next);
+  return next;
 }
 
 /* ------------------------------ platform detection ------------------------------ */
@@ -94,14 +149,15 @@ type ElectronBlocker = {
   getStatus: () => Promise<any>;
   setRules: (rules: BlockRule[]) => Promise<any>;
   setFocusMode: (on: boolean) => Promise<any>;
+  resetUsage?: () => Promise<any>;
   checkPermissions: () => Promise<any>;
   requestPermissions: () => Promise<any>;
   getDnsBlocker: () => Promise<any>;
   setDnsBlocker: (disabled: boolean) => Promise<any>;
   listApps: () => Promise<any>;
-  onUsage: (cb: (d: { usage: UsageMap }) => void) => () => void;
+  onUsage: (cb: (d: { usage: UsageMap; blockedToday?: number }) => void) => () => void;
   onBlocked: (
-    cb: (d: { ruleId: string; name: string; reason: string }) => void,
+    cb: (d: { ruleId: string; name: string; reason: string; blockedToday?: number }) => void,
   ) => () => void;
 };
 
@@ -114,11 +170,12 @@ type AndroidBlocker = {
   getStatus: () => Promise<any>;
   setRules: (rules: BlockRule[]) => Promise<any>;
   setFocusMode: (on: boolean) => Promise<any>;
+  resetUsage?: () => Promise<any>;
   requestPermissions: () => Promise<any>;
   listApps: () => Promise<any>;
   onUsage: (cb: (d: { usage: UsageMap }) => void) => void;
   onBlocked: (
-    cb: (d: { ruleId: string; name: string; reason: string }) => void,
+    cb: (d: { ruleId: string; name: string; reason: string; blockedToday?: number }) => void,
   ) => void;
 };
 
@@ -133,6 +190,7 @@ function androidBlocker(): AndroidBlocker | null {
         getStatus: () => reg.getStatus(),
         setRules: (r) => reg.setRules({ rules: r }),
         setFocusMode: (on) => reg.setFocusMode({ on }),
+        resetUsage: typeof reg.resetUsage === "function" ? () => reg.resetUsage() : undefined,
         requestPermissions: () => reg.requestPermissions(),
         listApps: () => reg.listApps(),
         onUsage: (cb) =>
@@ -169,6 +227,9 @@ export async function getBlockerStatus(): Promise<{
           nativeBlocking: true,
           permissionsGranted: !!perm.admin || !!perm.hostsWritable,
           tracking: !!s.tracking,
+          focusMode: !!s.focusMode,
+          blockedToday:
+            typeof s.blockedToday === "number" ? s.blockedToday : loadBlockedCountLocal(),
         },
         usage: s.usage || {},
       };
@@ -186,6 +247,10 @@ export async function getBlockerStatus(): Promise<{
           nativeBlocking: true,
           permissionsGranted: !!s.permissionsGranted,
           tracking: !!s.tracking,
+          vpnRunning: !!s.vpnRunning,
+          focusMode: !!s.focusMode,
+          blockedToday:
+            typeof s.blockedToday === "number" ? s.blockedToday : loadBlockedCountLocal(),
         },
         usage: s.usage || {},
       };
@@ -199,6 +264,7 @@ export async function getBlockerStatus(): Promise<{
       nativeBlocking: false,
       permissionsGranted: false,
       tracking: false,
+      blockedToday: loadBlockedCountLocal(),
     },
     usage: loadUsageLocal(),
   };
@@ -230,6 +296,28 @@ export async function setNativeFocusMode(on: boolean): Promise<void> {
   if (eb) return void (await eb.setFocusMode(on));
   const ab = androidBlocker();
   if (ab) return void (await ab.setFocusMode(on));
+}
+
+export async function resetBlockerUsage(): Promise<{ usage: UsageMap; blockedToday: number }> {
+  saveUsageLocal({});
+  saveBlockedCountLocal(0);
+  const eb = electronBlocker();
+  if (eb?.resetUsage) {
+    try {
+      await eb.resetUsage();
+    } catch {
+      /* non-fatal */
+    }
+  }
+  const ab = androidBlocker();
+  if (ab?.resetUsage) {
+    try {
+      await ab.resetUsage();
+    } catch {
+      /* non-fatal */
+    }
+  }
+  return { usage: {}, blockedToday: 0 };
 }
 
 export async function requestBlockerPermissions(): Promise<boolean> {
@@ -281,9 +369,11 @@ export async function getInstalledApps(): Promise<
 }
 
 /** Subscribe to live usage updates. Returns an unsubscribe function. */
-export function subscribeUsage(cb: (usage: UsageMap) => void): () => void {
+export function subscribeUsage(
+  cb: (usage: UsageMap, blockedToday?: number) => void,
+): () => void {
   const eb = electronBlocker();
-  if (eb) return eb.onUsage((d) => cb(d.usage || {}));
+  if (eb) return eb.onUsage((d) => cb(d.usage || {}, d.blockedToday));
   const ab = androidBlocker();
   if (ab) {
     ab.onUsage((d) => {
@@ -293,13 +383,13 @@ export function subscribeUsage(cb: (usage: UsageMap) => void): () => void {
     return () => {};
   }
   // web: poll localStorage cache so multiple tabs stay in sync
-  const iv = setInterval(() => cb(loadUsageLocal()), 10000);
+  const iv = setInterval(() => cb(loadUsageLocal(), loadBlockedCountLocal()), 10000);
   return () => clearInterval(iv);
 }
 
 /** Subscribe to "an app was just blocked" events. Returns an unsubscribe function. */
 export function subscribeBlocked(
-  cb: (d: { ruleId: string; name: string; reason: string }) => void,
+  cb: (d: { ruleId: string; name: string; reason: string; blockedToday?: number }) => void,
 ): () => void {
   const eb = electronBlocker();
   if (eb) return eb.onBlocked(cb);
@@ -312,7 +402,11 @@ export function subscribeBlocked(
 }
 
 export function ruleProgress(rule: BlockRule, usage: UsageMap) {
-  const usedSec = usage[rule.target] || 0;
+  const norm =
+    rule.kind === "site"
+      ? normalizeSiteDomain(rule.target)
+      : normalizeAppTarget(rule.target);
+  const usedSec = Math.max(usage[rule.target] || 0, norm ? usage[norm] || 0 : 0);
   const limitSec = rule.dailyLimitMin * 60;
   const pct = limitSec > 0 ? Math.min(100, Math.round((usedSec / limitSec) * 100)) : rule.enabled ? 100 : 0;
   return { usedSec, limitSec, pct, blocked: rule.enabled && (limitSec === 0 || usedSec >= limitSec) };

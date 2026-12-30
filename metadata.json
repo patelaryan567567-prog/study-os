@@ -1,0 +1,8 @@
+{
+  "name": "StudyOS",
+  "description": "StudyOS — smart learning platform with focus tools and app blocker",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -339,8 +339,8 @@ export async function refreshAiRecommendation(): Promise<void> {
   const cache = readLS<{ date?: string; text?: string }>(AI_CACHE_KEY, {});
   if (cache?.date === today && cache.text) return;
 
-  const { hasApiKey, askGemini } = await import("@/services/gemini/geminiService");
-  if (!hasApiKey()) return;
+  const { checkGeminiStatus, askGemini } = await import("@/services/gemini/geminiService");
+  if (!(await checkGeminiStatus())) return;
 
   const { buildStudyContext } = await import("@/services/ai/aiContext");
   const ctx = buildStudyContext();

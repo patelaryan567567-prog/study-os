@@ -18,7 +18,6 @@ import {
   Type,
   Contrast,
 } from "lucide-react";
-import { ApiKeyManager } from "@/modules/ai/ApiKeyManager";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { AnimatedButton } from "@/components/ui/AnimatedButton";
 import { GradientText } from "@/components/ui/GradientText";
@@ -30,6 +29,8 @@ import {
   readAccessibilityPreferences,
   type AccessibilityPreferences,
 } from "@/services/accessibility";
+import { UserApiKeyCard } from "@/modules/ai/UserApiKeyCard";
+import { USER_GEMINI_KEY_STORAGE } from "@/services/gemini/geminiService";
 
 interface KeyboardShortcuts {
   pomodoro: string;
@@ -434,12 +435,12 @@ export function Settings() {
       id: "ai",
       icon: Sparkles,
       title: "AI Assistant (Gemini)",
-      description: "Your personal Gemini API key powers StudyOS AI",
+      description: "Use your own personal Gemini API key (stored locally only)",
       color: "primary",
       glow: "rgba(139, 92, 246, 0.3)",
       children: (
         <div className="mt-4">
-          <ApiKeyManager variant="settings" />
+          <UserApiKeyCard compact />
         </div>
       ),
     },
@@ -538,7 +539,7 @@ export function Settings() {
               const data: Record<string, string | null> = {};
               for (let i = 0; i < localStorage.length; i++) {
                 const key = localStorage.key(i);
-                if (key?.startsWith("studyos_")) {
+                if (key?.startsWith("studyos_") && key !== USER_GEMINI_KEY_STORAGE) {
                   data[key] = localStorage.getItem(key);
                 }
               }

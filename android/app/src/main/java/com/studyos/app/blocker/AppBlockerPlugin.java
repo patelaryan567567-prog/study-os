@@ -53,17 +53,21 @@ public class AppBlockerPlugin extends Plugin {
 
     private JSObject statusResult() {
         BlockerEngine e = BlockerEngine.getInstance(getContext());
+        BlockerPrefs prefs = BlockerPrefs.get(getContext());
         JSObject o = new JSObject();
         o.put("platform", "android");
         o.put("nativeBlocking", true);
         o.put("permissionsGranted", allGranted());
         o.put("managementPermission", e.hasUsageAccess());
         o.put("overlayPermission", e.hasOverlayPermission());
+        o.put("notificationPermission", e.hasPostNotifications());
         o.put("tracking", e.isServiceRunning());
         o.put("vpnRunning", BlockVpnService.isRunning(getContext()));
+        o.put("focusMode", prefs.getFocusMode());
+        o.put("blockedToday", prefs.getBlockedCount());
 
         JSObject usage = new JSObject();
-        for (Map.Entry<String, Integer> en : BlockerPrefs.get(getContext()).getUsage().entrySet()) {
+        for (Map.Entry<String, Integer> en : prefs.getUsage().entrySet()) {
             usage.put(en.getKey(), en.getValue());
         }
         o.put("usage", usage);
@@ -125,35 +129,51 @@ public class AppBlockerPlugin extends Plugin {
     @PluginMethod
     public void setFocusMode(PluginCall call) {
         boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
-        BlockerPrefs.get(getContext()).setFocusMode(on);
+        BlockerPrefs prefs = BlockerPrefs.get(getContext());
+        prefs.setFocusMode(on);
         BlockerEngine.getInstance(getContext()).ensureService();
+        if (prefs.hasEnabledSiteRules()) {
+            if (BlockVpnService.prepare(getContext()) == null) {
+                BlockVpnService.start(getContext());
+            }
+        } else {
+            BlockVpnService.stop(getContext());
+        }
         call.resolve(new JSObject());
+    }
+
+    @PluginMethod
+    public void resetUsage(PluginCall call) {
+        BlockerPrefs.get(getContext()).resetUsage();
+        call.resolve(statusResult());
     }
 
     @PluginMethod
     public void requestPermissions(PluginCall call) {
         BlockerEngine e = BlockerEngine.getInstance(getContext());
-        pendingPermCall = call;
+        // Open only the next missing permission screen so Android Settings isn't stacked.
+        Intent next = null;
+        if (!e.hasUsageAccess()) {
+            next = new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS);
+        } else if (!e.hasOverlayPermission() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            next = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getContext().getPackageName()));
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !e.hasPostNotifications()) {
+            next = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+        }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !e.hasPostNotifications()) {
-            try {
-                Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
-                getActivity().startActivity(intent);
-            } catch (Exception ignored) {
-            }
+        if (next == null) {
+            call.resolve(statusResult());
+            return;
         }
+
+        pendingPermCall = call;
         try {
-            getActivity().startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
-        } catch (Exception ignored) {
-        }
-        if (!e.hasOverlayPermission() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:" + getContext().getPackageName()));
-                getActivity().startActivity(intent);
-            } catch (Exception ignored) {
-            }
+            getActivity().startActivity(next);
+        } catch (Exception ex) {
+            pendingPermCall = null;
+            call.resolve(statusResult());
         }
         // Resolved in handleOnResume after the user returns from Settings.
     }
@@ -198,6 +218,7 @@ public class AppBlockerPlugin extends Plugin {
         data.put("ruleId", ruleId == null ? "" : ruleId);
         data.put("name", name == null ? "" : name);
         data.put("reason", reason == null ? "limit" : reason);
+        data.put("blockedToday", BlockerPrefs.get(getContext()).getBlockedCount());
         notifyListeners("blocker:blocked", data);
     }
 }

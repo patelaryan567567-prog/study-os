@@ -8,7 +8,7 @@ import { create } from "zustand";
 import {
   askGeminiStream,
   hasApiKey,
-  syncApiKeysFromCloud,
+  MissingApiKeyError,
   type ChatMessage,
   type ImageAttachment,
 } from "@/services/gemini/geminiService";
@@ -18,7 +18,6 @@ import {
   type AIAction,
 } from "@/services/ai/aiActions";
 import { buildStudyContext } from "@/services/ai/aiContext";
-import { useAppStore } from "@/store";
 
 export interface Conversation {
   id: string;
@@ -83,7 +82,6 @@ interface AIChatState {
   input: string;
   attachments: ImageAttachment[];
   busy: boolean;
-  keyBusy: boolean;
   streaming: string | null;
   elapsed: number;
   error: string | null;
@@ -95,8 +93,7 @@ interface AIChatState {
   initialized: boolean;
 
   init: () => Promise<void>;
-  refreshKeyReady: () => void;
-  restoreKeysFromCloud: (uid: string) => Promise<void>;
+  refreshKeyReady: () => Promise<void>;
   setActiveId: (id: string | null) => void;
   setInput: (v: string) => void;
   newChat: () => void;
@@ -108,7 +105,6 @@ interface AIChatState {
   approveActions: () => void;
   discardActions: () => void;
   toggleAutoApply: () => void;
-  saveAndTestKey: (key: string) => Promise<void>;
 }
 
 let abortController: AbortController | null = null;
@@ -122,7 +118,6 @@ export const useAIChatStore = create<AIChatState>((set, get) => ({
   input: "",
   attachments: [],
   busy: false,
-  keyBusy: false,
   streaming: null,
   elapsed: 0,
   error: null,
@@ -133,8 +128,9 @@ export const useAIChatStore = create<AIChatState>((set, get) => ({
   keyReady: hasApiKey(),
   initialized: false,
 
-  /** Idempotent bootstrap: loads history, binds listeners, restores keys. */
+  /** Idempotent bootstrap: loads history, binds listeners, syncs local API key state. */
   init: async () => {
+    set({ keyReady: hasApiKey() });
     if (get().initialized) return;
     if (!initPromise) {
       initPromise = (async () => {
@@ -142,28 +138,22 @@ export const useAIChatStore = create<AIChatState>((set, get) => ({
           listenersBound = true;
           window.addEventListener("online", () => set({ online: true }));
           window.addEventListener("offline", () => set({ online: false }));
+          window.addEventListener("storage", (e) => {
+            if (e.key === "studyos_user_gemini_api_key_v1") {
+              set({ keyReady: hasApiKey(), error: null });
+            }
+          });
         }
         const cs = await loadConversations();
         if (cs.length) set({ conversations: cs, activeId: cs[0].id });
-        // Background: pull every key saved on this account so the user never
-        // has to re-enter API keys after re-login or on a new device.
-        const user = useAppStore.getState().user;
-        if (user?.id) await get().restoreKeysFromCloud(user.id);
         set({ initialized: true, keyReady: hasApiKey() });
       })();
     }
     await initPromise;
   },
 
-  refreshKeyReady: () => set({ keyReady: hasApiKey() }),
-
-  restoreKeysFromCloud: async (uid) => {
-    try {
-      const ok = await syncApiKeysFromCloud(uid);
-      if (ok || hasApiKey()) set({ keyReady: true });
-    } catch {
-      /* offline — local keys (if any) keep working */
-    }
+  refreshKeyReady: async () => {
+    set({ keyReady: hasApiKey(), error: null });
   },
 
   setActiveId: (id) => set({ activeId: id }),
@@ -317,6 +307,11 @@ export const useAIChatStore = create<AIChatState>((set, get) => ({
     } catch (e: any) {
       if (e?.name === "AbortError") {
         set({ streaming: null }); // user pressed Stop — no error needed
+      } else if (e instanceof MissingApiKeyError || e?.name === "MissingApiKeyError") {
+        set({
+          keyReady: false,
+          error: e?.message || "Please add your own Gemini API key to continue.",
+        });
       } else {
         set({ error: e?.message || "Something went wrong." });
       }
@@ -347,36 +342,6 @@ export const useAIChatStore = create<AIChatState>((set, get) => ({
     const next = !get().autoApply;
     localStorage.setItem(AUTO_APPLY_KEY, String(next));
     set({ autoApply: next });
-  },
-
-  /**
-   * Validate + save one more API key (slot 1, 2 or 3 — 1 is enough).
-   * On test failure the just-added key is rolled back and the error thrown.
-   */
-  saveAndTestKey: async (key) => {
-    const trimmed = key.trim();
-    if (trimmed.length < 20) {
-      throw new Error("That doesn't look like a valid Gemini API key.");
-    }
-    set({ keyBusy: true, error: null });
-    try {
-      const svc = await import("@/services/gemini/geminiService");
-      const before = svc.getApiKeys();
-      const list = svc.addApiKey(trimmed);
-      const added = list.length > before.length;
-      try {
-        await svc.testApiKey(trimmed);
-      } catch (e) {
-        if (added) svc.removeApiKey(trimmed); // roll back the failed key
-        throw e;
-      }
-      // Follow the account: saved once, auto-applied on every login/device.
-      const user = useAppStore.getState().user;
-      if (user?.id) await svc.syncApiKeysToCloud(user.id, svc.getApiKeys());
-      set({ keyReady: true });
-    } finally {
-      set({ keyBusy: false });
-    }
   },
 }));
 

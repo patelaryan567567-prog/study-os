@@ -14,13 +14,18 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 
 import androidx.core.app.NotificationCompat;
 
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -31,8 +36,16 @@ public class BlockerForegroundService extends Service {
     private static final String CHANNEL_ID = "studyos_blocker";
     private static final int NOTIF_ID = 1001;
     private static final long POLL_MS = 3000;
+    private static final long FOREGROUND_LOOKBACK_MS = 15 * 60 * 1000L;
+    private static final long BLOCK_NOTIFY_COOLDOWN_MS = 30_000L;
+    private static final Set<String> BROWSER_KEYWORDS = new HashSet<>(Arrays.asList(
+            "chrome", "firefox", "brave", "opera", "edge", "emmx",
+            "sbrowser", "duckduckgo", "kiwi", "vivaldi", "browser", "puffin"
+    ));
     private static final AtomicBoolean runningFlag = new AtomicBoolean(false);
 
+    private final Map<String, Long> lastBlockedNotify = new HashMap<>();
+    private String lastForegroundPkg;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable loop = new Runnable() {
         @Override
@@ -104,23 +117,45 @@ public class BlockerForegroundService extends Service {
             runningFlag.set(false);
             return;
         }
+        // Check screen state so locking the phone clears the active overlay and stops metering.
+        if (!isScreenInteractive()) {
+            lastForegroundPkg = null;
+            BlockOverlayManager.dismiss();
+            return;
+        }
+
         Map<String, Integer> fresh = readUsage();
         BlockerPrefs prefs = BlockerPrefs.get(this);
         Map<String, Integer> merged = new HashMap<>(prefs.getUsage());
         for (Map.Entry<String, Integer> e : fresh.entrySet()) merged.put(e.getKey(), e.getValue());
-        prefs.setUsage(merged);
-        BlockerEngine.getInstance(this).notifyUsage(merged);
 
         String fg = currentForegroundPackage();
         boolean focus = prefs.getFocusMode();
         String self = getPackageName();
+        List<BlockerRule> rules = prefs.getRules();
+
+        // Meter enabled time-limited site rules while a browser is in the foreground.
+        if (fg != null && isBrowserPackage(fg)) {
+            int deltaSec = (int) (POLL_MS / 1000L);
+            for (BlockerRule r : rules) {
+                if (!r.enabled || !"site".equals(r.kind) || r.dailyLimitMin <= 0) continue;
+                String domain = BlockerPrefs.normalizeDomain(r.target);
+                if (domain.isEmpty()) continue;
+                merged.put(domain, merged.getOrDefault(domain, 0) + deltaSec);
+            }
+        }
+
+        prefs.setUsage(merged);
+        BlockerEngine.getInstance(this).notifyUsage(merged);
+
         if (fg == null || fg.equals(self)) {
             BlockOverlayManager.dismiss();
             return;
         }
 
         boolean blocked = false;
-        for (BlockerRule r : prefs.getRules()) {
+        long now = System.currentTimeMillis();
+        for (BlockerRule r : rules) {
             if (!r.enabled || !"app".equals(r.kind) || r.target == null) continue;
             if (!r.target.equalsIgnoreCase(fg)) continue;
             int used = merged.getOrDefault(fg, 0);
@@ -129,14 +164,38 @@ public class BlockerForegroundService extends Service {
             if (block) {
                 blocked = true;
                 String name = (r.name != null && !r.name.isEmpty()) ? r.name : fg;
-                BlockerEngine.getInstance(this).notifyBlocked(
-                        r.id == null ? "" : r.id,
-                        name,
-                        focus ? "focus" : "limit");
-                BlockOverlayManager.show(getApplicationContext(), name);
+                String reason = focus ? "focus" : "limit";
+                String notifyKey = (r.id != null && !r.id.isEmpty()) ? r.id : fg.toLowerCase(Locale.US);
+                Long lastEmit = lastBlockedNotify.get(notifyKey);
+                if (lastEmit == null || now - lastEmit >= BLOCK_NOTIFY_COOLDOWN_MS) {
+                    lastBlockedNotify.put(notifyKey, now);
+                    prefs.incrementBlockedCount();
+                    BlockerEngine.getInstance(this).notifyBlocked(
+                            r.id == null ? "" : r.id,
+                            name,
+                            reason);
+                }
+                BlockOverlayManager.show(getApplicationContext(), name, reason);
+                break;
             }
         }
         if (!blocked) BlockOverlayManager.dismiss();
+    }
+
+    private boolean isScreenInteractive() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (pm == null) return true;
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH
+                ? pm.isInteractive()
+                : pm.isScreenOn();
+    }
+
+    private boolean isBrowserPackage(String pkg) {
+        String lower = pkg.toLowerCase(Locale.US);
+        for (String kw : BROWSER_KEYWORDS) {
+            if (lower.contains(kw)) return true;
+        }
+        return false;
     }
 
     private Map<String, Integer> readUsage() {
@@ -162,13 +221,14 @@ public class BlockerForegroundService extends Service {
     }
 
     private String currentForegroundPackage() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return lastForegroundPkg;
         UsageStatsManager usm = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
-        if (usm == null) return null;
+        if (usm == null) return lastForegroundPkg;
         long end = System.currentTimeMillis();
-        UsageEvents events = usm.queryEvents(end - 60000, end);
+        UsageEvents events = usm.queryEvents(end - FOREGROUND_LOOKBACK_MS, end);
         UsageEvents.Event ev = new UsageEvents.Event();
-        String lastFg = null;
+        String lastFg = lastForegroundPkg;
+        boolean sawEvent = false;
         while (events.hasNextEvent()) {
             events.getNextEvent(ev);
             int type = ev.getEventType();
@@ -181,11 +241,16 @@ public class BlockerForegroundService extends Service {
                     && type == UsageEvents.Event.ACTIVITY_PAUSED);
             if (movedToForeground) {
                 lastFg = ev.getPackageName();
+                sawEvent = true;
             } else if (movedToBackground) {
-                if (ev.getPackageName().equals(lastFg)) lastFg = null;
+                if (ev.getPackageName().equals(lastFg)) {
+                    lastFg = null;
+                    sawEvent = true;
+                }
             }
         }
-        return lastFg;
+        if (sawEvent) lastForegroundPkg = lastFg;
+        return lastForegroundPkg;
     }
 
     private Notification buildNotification() {

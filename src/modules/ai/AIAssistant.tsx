@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
-import { ApiKeyManager } from "@/modules/ai/ApiKeyManager";
+import { Modal } from "@/components/ui/Modal";
 import { useAIChatStore } from "@/store/aiChatStore";
 import { actionLabel } from "@/services/ai/aiActions";
+import { UserApiKeyCard } from "@/modules/ai/UserApiKeyCard";
 import {
   Sparkles,
   Send,
@@ -24,6 +25,7 @@ import {
   ListPlus,
   CheckCircle2,
   ShieldCheck,
+  KeyRound,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import ReactMarkdown from "react-markdown";
@@ -93,6 +95,7 @@ export function AIAssistant() {
     toggleAutoApply,
   } = useAIChatStore();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -120,26 +123,24 @@ export function AIAssistant() {
   /* send / stop / approveActions / toggleAutoApply all come from the
      global store — they keep running across page switches. */
 
-  /* ---------------- API key onboarding (1–3 keys, auto-fallback) ---------------- */
+  /* ---------------- BYOK Gemini API key setup ---------------- */
   if (!keyReady) {
     return (
       <div className="max-w-2xl mx-auto space-y-6">
-        <Card padding="lg" className="glow-border-purple">
+        <Card padding="lg" className="glow-border-purple space-y-5">
           <div className="text-center">
             <Sparkles size={40} className="mx-auto text-purple-400" />
             <h3 className="text-2xl font-bold gradient-title mt-3">
-              Activate StudyOS AI
+              Connect Your Gemini API Key
             </h3>
             <p className="text-sm text-[var(--color-text-muted)] mt-2 max-w-md mx-auto">
-              Bring your own free Gemini API key(s) — they stay yours, are saved
-              once, and sync to your account so you never enter them again.
+              StudyOS AI runs using your own personal Gemini API key so every
+              user controls their own usage. Add your key below to start chatting.
             </p>
           </div>
-          <div className="mt-6 text-left">
-            <ApiKeyManager variant="page" />
-          </div>
+          <UserApiKeyCard />
           {error && (
-            <p className="text-sm text-red-400 mt-3 text-center">{error}</p>
+            <p className="text-sm text-red-400 text-center">{error}</p>
           )}
         </Card>
       </div>
@@ -220,15 +221,25 @@ export function AIAssistant() {
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={toggleAutoApply}
-            className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${autoApply ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-200" : "border-white/15 bg-white/5 text-[var(--color-text-muted)]"}`}
-            aria-pressed={autoApply}
-            title="When enabled, AI-created items are saved straight to StudyOS"
-          >
-            <ShieldCheck size={14} /> {autoApply ? "Auto-add on" : "Review mode"}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setApiKeyModalOpen(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-medium text-[var(--color-text-muted)] hover:text-white transition-colors"
+              title="Manage your Gemini API key"
+            >
+              <KeyRound size={13} /> API Key
+            </button>
+            <button
+              type="button"
+              onClick={toggleAutoApply}
+              className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${autoApply ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-200" : "border-white/15 bg-white/5 text-[var(--color-text-muted)]"}`}
+              aria-pressed={autoApply}
+              title="When enabled, AI-created items are saved straight to StudyOS"
+            >
+              <ShieldCheck size={14} /> {autoApply ? "Auto-add on" : "Review mode"}
+            </button>
+          </div>
           {!online && (
             <span className="flex items-center gap-1 text-xs text-amber-400">
               <WifiOff size={12} /> Offline
@@ -424,6 +435,18 @@ export function AIAssistant() {
           </div>
         </Card>
       </div>
+
+      <Modal
+        open={apiKeyModalOpen}
+        onClose={() => setApiKeyModalOpen(false)}
+        title="Your Gemini API Key"
+      >
+        <UserApiKeyCard
+          compact
+          onSaved={() => setApiKeyModalOpen(false)}
+          onRemoved={() => setApiKeyModalOpen(false)}
+        />
+      </Modal>
     </div>
   );
 }

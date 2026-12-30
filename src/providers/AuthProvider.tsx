@@ -21,7 +21,6 @@ import { activateAccountStorage, syncOnLogin } from "@/services/appDataSync";
 import { isElectron } from "@/native/externalBrowser";
 import { useAppStore } from "@/store";
 import { getLevelFromXP } from "@/utils";
-import { syncApiKeysFromCloud } from "@/services/gemini/geminiService";
 import {
   ensureFirebaseConfigReady,
   hasFirebaseConfig,
@@ -166,12 +165,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             // localStorage is shared by every account on this computer; switch
             // to this user's cache before any read or cloud sync happens.
             activateAccountStorage(nextUser.uid);
-
-            // Restore this account's saved Gemini API keys right away — the
-            // keys live on the Firestore profile (never deleted automatically),
-            // so a re-login or a new device applies ALL saved keys with no
-            // re-entry. Local-only keys are union-merged back to the cloud.
-            void syncApiKeysFromCloud(nextUser.uid).catch(() => {});
 
             const profile = await createUserProfileIfNotExists({
               uid: nextUser.uid,

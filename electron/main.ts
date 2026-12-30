@@ -134,7 +134,7 @@ function createWindow() {
   // authDomain iframe it needs, leaving users stuck on the login page after Google.
 
   const isFirebaseAuthHost = (url: string): boolean => {
-    const { hostname } = new URL(url;
+    const { hostname } = new URL(url);
     return (
       hostname === "accounts.google.com" ||
       hostname.startsWith("accounts.") ||

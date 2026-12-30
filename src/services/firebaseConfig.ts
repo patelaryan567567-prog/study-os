@@ -13,37 +13,26 @@ function getEnvValue(name: string): string {
   return import.meta.env[name]?.trim() ?? "";
 }
 
+function cleanConfigValue(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || /^your_/i.test(trimmed) || trimmed === "G-XXXXXXXXXX") {
+    return "";
+  }
+  return trimmed;
+}
+
 function normalizeRuntimeConfig(value: unknown): Partial<FirebaseOptions> {
   if (!value || typeof value !== "object") return {};
+  const v = value as Record<string, unknown>;
   return {
-    apiKey:
-      typeof (value as Record<string, unknown>).apiKey === "string"
-        ? String((value as Record<string, unknown>).apiKey)
-        : "",
-    authDomain:
-      typeof (value as Record<string, unknown>).authDomain === "string"
-        ? String((value as Record<string, unknown>).authDomain)
-        : "",
-    projectId:
-      typeof (value as Record<string, unknown>).projectId === "string"
-        ? String((value as Record<string, unknown>).projectId)
-        : "",
-    storageBucket:
-      typeof (value as Record<string, unknown>).storageBucket === "string"
-        ? String((value as Record<string, unknown>).storageBucket)
-        : "",
-    messagingSenderId:
-      typeof (value as Record<string, unknown>).messagingSenderId === "string"
-        ? String((value as Record<string, unknown>).messagingSenderId)
-        : "",
-    appId:
-      typeof (value as Record<string, unknown>).appId === "string"
-        ? String((value as Record<string, unknown>).appId)
-        : "",
-    measurementId:
-      typeof (value as Record<string, unknown>).measurementId === "string"
-        ? String((value as Record<string, unknown>).measurementId)
-        : "",
+    apiKey: cleanConfigValue(v.apiKey),
+    authDomain: cleanConfigValue(v.authDomain),
+    projectId: cleanConfigValue(v.projectId),
+    storageBucket: cleanConfigValue(v.storageBucket),
+    messagingSenderId: cleanConfigValue(v.messagingSenderId),
+    appId: cleanConfigValue(v.appId),
+    measurementId: cleanConfigValue(v.measurementId),
   };
 }
 
@@ -61,7 +50,11 @@ export async function ensureFirebaseConfigReady(): Promise<void> {
   if (hasFirebaseConfig()) return;
 
   try {
-    const response = await fetch("./firebase-config.json", {
+    const configUrl =
+      typeof window !== "undefined" && window.location.protocol === "file:"
+        ? "./firebase-config.json"
+        : "/firebase-config.json";
+    const response = await fetch(configUrl, {
       cache: "no-store",
     });
     if (!response.ok) return;
@@ -80,7 +73,7 @@ export function hasFirebaseConfig(): boolean {
   const runtime = readRuntimeConfig();
   const requiredKeys = ["apiKey", "authDomain", "projectId", "appId"] as const;
 
-  const hasEnvConfig = requiredKeys.some((key) => {
+  const hasEnvConfig = requiredKeys.every((key) => {
     const envName = {
       apiKey: "VITE_FIREBASE_API_KEY",
       authDomain: "VITE_FIREBASE_AUTH_DOMAIN",

@@ -42,28 +42,58 @@ interface BlockerState {
 }
 
 const POLL_INTERVAL_MS = 5000;
+const BLOCK_EVENT_COOLDOWN_MS = 30_000;
 const HOSTS_BEGIN = "# >>> StudyOS Blocker BEGIN >>>";
 const HOSTS_END = "# <<< StudyOS Blocker END <<<";
+const STRICT_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 let state: BlockerState = { rules: [], focusMode: false };
 let usage: UsageMap = {};
+let usageDate = todayKey();
+let blockedToday = 0;
 let pollTimer: NodeJS.Timeout | null = null;
-let warned = new Set<string>();
+const warned = new Set<string>();
+const lastBlockedEmit = new Map<string, number>();
+
+function todayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function rolloverIfNewDay(): boolean {
+  const today = todayKey();
+  if (usageDate === today) return false;
+  usageDate = today;
+  usage = {};
+  blockedToday = 0;
+  warned.clear();
+  lastBlockedEmit.clear();
+  persist();
+  return true;
+}
 
 function stateFile() {
   return path.join(app.getPath("userData"), "blocker-state.json");
 }
 
 function loadPersisted() {
+  const today = todayKey();
   try {
     const raw = fs.readFileSync(stateFile(), "utf-8");
     const parsed = JSON.parse(raw);
-    // reset usage if the day changed
-    const today = new Date().toISOString().slice(0, 10);
-    if (parsed.date !== today) parsed.usage = {};
-    usage = parsed.usage || {};
+    if (parsed.date !== today) {
+      usage = {};
+      blockedToday = 0;
+      usageDate = today;
+    } else {
+      usage = parsed.usage && typeof parsed.usage === "object" ? parsed.usage : {};
+      blockedToday = Number.isFinite(parsed.blockedToday) ? Math.max(0, Math.floor(parsed.blockedToday)) : 0;
+      usageDate = today;
+    }
   } catch {
     usage = {};
+    blockedToday = 0;
+    usageDate = today;
   }
 }
 
@@ -71,12 +101,35 @@ function persist() {
   try {
     fs.writeFileSync(
       stateFile(),
-      JSON.stringify({ date: new Date().toISOString().slice(0, 10), usage }),
+      JSON.stringify({ date: usageDate, usage, blockedToday }),
       "utf-8",
     );
   } catch (e) {
     console.warn("blocker persist failed", e);
   }
+}
+
+function recordBlockedAttempt(rule: BlockRule, friendly: string, reason: "focus" | "limit", win: BrowserWindow | null) {
+  const now = Date.now();
+  const key = rule.id || rule.target.toLowerCase();
+  const prev = lastBlockedEmit.get(key) ?? 0;
+  if (now - prev >= BLOCK_EVENT_COOLDOWN_MS) {
+    lastBlockedEmit.set(key, now);
+    blockedToday += 1;
+    persist();
+    if (win) {
+      win.webContents.send("blocker:blocked", {
+        ruleId: rule.id,
+        name: friendly,
+        reason,
+        blockedToday,
+      });
+    }
+  }
+}
+
+function normalizeProcessName(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.exe$/i, "");
 }
 
 function mainWindow(): BrowserWindow | null {
@@ -131,11 +184,13 @@ $h = [Win]::GetForegroundWindow(); $pid2 = 0; [Win]::GetWindowThreadProcessId($h
       const name = stdout.trim();
       return name ? { process: name.toLowerCase() } : null;
     }
-    const { stdout } = await execFileAsync("bash", [
-      "-c",
-      "xdotool getwindowfocus getwindowpid | xargs -I{} cat /proc/{}/comm",
+    const { stdout: pidOut } = await execFileAsync("xdotool", [
+      "getwindowfocus",
+      "getwindowpid",
     ]);
-    const name = stdout.trim();
+    const pid = pidOut.trim();
+    if (!/^\d+$/.test(pid)) return null;
+    const name = fs.readFileSync(`/proc/${pid}/comm`, "utf-8").trim();
     return name ? { process: name.toLowerCase() } : null;
   } catch {
     return null;
@@ -143,18 +198,29 @@ $h = [Win]::GetForegroundWindow(); $pid2 = 0; [Win]::GetWindowThreadProcessId($h
 }
 
 async function enforce() {
+  const rolledOver = rolloverIfNewDay();
+  const win = mainWindow();
+  if (rolledOver) {
+    await applySiteRules();
+    win?.webContents.send("blocker:usage", { usage, blockedToday });
+  }
+
   const fg = await getForegroundProcess();
   if (!fg) return;
-  const target = fg.process;
-  const win = mainWindow();
+  const target = normalizeProcessName(fg.process);
 
   // ── APP rules: foreground minute metering + enforcement ──
   let appBlocked = false;
-  const rule = state.rules.find(
-    (r) => r.enabled && r.kind === "app" && target.includes(r.target.toLowerCase()),
-  );
+  const rule = state.rules.find((r) => {
+    if (!r.enabled || r.kind !== "app") return false;
+    const normRule = normalizeProcessName(r.target);
+    if (normRule.length < 2) return false;
+    return target === normRule || target.includes(normRule);
+  });
   if (rule) {
-    usage[rule.target] = (usage[rule.target] || 0) + POLL_INTERVAL_MS / 1000;
+    const usageKey = normalizeProcessName(rule.target);
+    const currentUsed = Math.max(usage[rule.target] || 0, usage[usageKey] || 0);
+    usage[rule.target] = currentUsed + POLL_INTERVAL_MS / 1000;
     persist();
 
     const limitSec = rule.dailyLimitMin * 60;
@@ -165,6 +231,7 @@ async function enforce() {
     if (blockedNow) {
       appBlocked = true;
       const friendly = rule.name || rule.target;
+      const reason: "focus" | "limit" = state.focusMode ? "focus" : "limit";
       if (!warned.has(rule.id)) {
         warned.add(rule.id);
         notify(
@@ -177,32 +244,33 @@ async function enforce() {
       if (win) {
         win.show();
         win.focus();
-        win.webContents.send("blocker:blocked", {
-          ruleId: rule.id,
-          name: friendly,
-          reason: state.focusMode ? "focus" : "limit",
-        });
       }
-      // strict mode: terminate the offending process (Windows needs .exe)
+      recordBlockedAttempt(rule, friendly, reason, win);
+      // strict mode: terminate the offending process (Windows needs /F /T and .exe)
       if (rule.strict) {
         try {
-          const exe =
-            process.platform === "win32" && !rule.target.endsWith(".exe")
-              ? `${rule.target}.exe`
-              : rule.target;
-          if (process.platform === "win32")
-            await execFileAsync(SYS("taskkill.exe"), ["/IM", exe]);
-          else if (process.platform === "darwin")
-            await execFileAsync("osascript", [
-              "-e",
-              `tell application "${rule.target}" to quit`,
-            ]);
-          else await execFileAsync("bash", ["-c", `pkill -f ${rule.target}`]);
+          const cleanTarget = rule.target.replace(/[\r\n\0]/g, "").trim();
+          if (cleanTarget) {
+            if (process.platform === "win32") {
+              const exe = cleanTarget.toLowerCase().endsWith(".exe")
+                ? cleanTarget
+                : `${cleanTarget}.exe`;
+              await execFileAsync(SYS("taskkill.exe"), ["/F", "/T", "/IM", exe]);
+            } else if (process.platform === "darwin") {
+              const escaped = cleanTarget.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+              await execFileAsync("osascript", [
+                "-e",
+                `tell application "${escaped}" to quit`,
+              ]);
+            } else {
+              await execFileAsync("pkill", ["-f", cleanTarget]);
+            }
+          }
         } catch {
           /* process may have already closed */
         }
       }
-    } else if (overLimit === false) {
+    } else if (!overLimit) {
       warned.delete(rule.id);
     }
   }
@@ -217,11 +285,13 @@ async function enforce() {
     );
     let crossed = false;
     for (const r of limited) {
-      const used = (usage[r.target] || 0) + POLL_INTERVAL_MS / 1000;
-      usage[r.target] = used;
+      const domainKey = normaliseDomain(r.target) || r.target;
+      const used = Math.max(usage[r.target] || 0, usage[domainKey] || 0) + POLL_INTERVAL_MS / 1000;
+      usage[domainKey] = used;
+      if (domainKey !== r.target) usage[r.target] = used;
       if (used >= r.dailyLimitMin * 60) {
         crossed = true;
-        const friendly = r.name || r.target;
+        const friendly = r.name || domainKey;
         if (!warned.has(r.id)) {
           warned.add(r.id);
           notify(
@@ -229,12 +299,7 @@ async function enforce() {
             `You've used ${friendly} for ${r.dailyLimitMin} min today. Blocked until tomorrow.`,
           );
         }
-        if (win)
-          win.webContents.send("blocker:blocked", {
-            ruleId: r.id,
-            name: friendly,
-            reason: "limit",
-          });
+        recordBlockedAttempt(r, friendly, "limit", win);
       } else {
         warned.delete(r.id);
       }
@@ -244,7 +309,7 @@ async function enforce() {
   }
 
   // stream usage to renderer
-  win?.webContents.send("blocker:usage", { usage });
+  win?.webContents.send("blocker:usage", { usage, blockedToday });
 }
 
 function hasEnabledAppRules(): boolean {
@@ -309,10 +374,18 @@ async function writeHostsBlock(domains: string[]): Promise<{ ok: boolean; error?
       content.slice(endIdx + HOSTS_END.length).replace(/^\n+/, "\n");
   }
   if (domains.length > 0) {
+    // Write both IPv4 (0.0.0.0) and IPv6 (::) entries so dual-stack browsers
+    // cannot bypass the hosts block via AAAA lookups.
     const lines = domains
-      .filter((d) => d.trim())
-      .map((d) => `0.0.0.0 ${d.trim()} # studyos-block`);
-    content += `\n${HOSTS_BEGIN}\n${lines.join("\n")}\n${HOSTS_END}\n`;
+      .map((d) => d.trim())
+      .filter((d) => STRICT_HOSTNAME_RE.test(d))
+      .flatMap((d) => [
+        `0.0.0.0 ${d} # studyos-block`,
+        `:: ${d} # studyos-block`,
+      ]);
+    if (lines.length > 0) {
+      content += `\n${HOSTS_BEGIN}\n${lines.join("\n")}\n${HOSTS_END}\n`;
+    }
   }
   try {
     fs.writeFileSync(hostsPath, content, "utf-8");
@@ -353,22 +426,32 @@ function normaliseDomain(value: string): string | null {
     .toLowerCase()
     .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
     .split(/[/?#]/, 1)[0]
+    .replace(/:\d+$/, "")
     .replace(/^\.+|\.+$/g, "");
-  return domain && !/[\s\\]/.test(domain) ? domain : null;
+  return domain && STRICT_HOSTNAME_RE.test(domain) ? domain : null;
 }
 
 function buildSiteBlockList(): string[] {
+  rolloverIfNewDay();
   const domains = state.rules
     .filter((r) => r.enabled && r.kind === "site")
     .filter((r) => {
       if (state.focusMode || r.dailyLimitMin === 0) return true;
-      return (usage[r.target] || 0) >= r.dailyLimitMin * 60;
+      const norm = normaliseDomain(r.target);
+      const used = Math.max(usage[r.target] || 0, norm ? usage[norm] || 0 : 0);
+      return used >= r.dailyLimitMin * 60;
     })
     .map((r) => normaliseDomain(r.target))
     .filter((domain): domain is string => !!domain);
-  return [...new Set(domains.flatMap((domain) =>
-    domain.startsWith("www.") ? [domain] : [domain, `www.${domain}`],
-  ))];
+  return [
+    ...new Set(
+      domains.flatMap((domain) => {
+        const bare = domain.startsWith("www.") ? domain.slice(4) : domain;
+        if (bare.startsWith("m.")) return [domain, bare];
+        return [bare, `www.${bare}`, `m.${bare}`];
+      }),
+    ),
+  ];
 }
 
 async function applySiteRules(): Promise<{ ok: boolean; error?: string }> {
@@ -379,10 +462,12 @@ async function applySiteRules(): Promise<{ ok: boolean; error?: string }> {
 
 async function flushDns() {
   try {
-    if (process.platform === "win32")
+    if (process.platform === "win32") {
       await execFileAsync(SYS("ipconfig.exe"), ["/flushdns"]);
-    else if (process.platform === "darwin")
-      await execFileAsync("bash", ["-c", "dscacheutil -flushcache; killall -HUP mDNSResponder"]);
+    } else if (process.platform === "darwin") {
+      await execFileAsync("dscacheutil", ["-flushcache"]).catch(() => {});
+      await execFileAsync("killall", ["-HUP", "mDNSResponder"]).catch(() => {});
+    }
   } catch {
     /* non-fatal */
   }
@@ -614,15 +699,19 @@ export function initAppBlocker() {
   loadPersisted();
   loadDnsPref();
 
-  ipcMain.handle("blocker:getStatus", () => ({
-    platform: "desktop",
-    os: process.platform,
-    admin: null, // computed lazily below
-    tracking: !!pollTimer,
-    focusMode: state.focusMode,
-    rules: state.rules,
-    usage,
-  }));
+  ipcMain.handle("blocker:getStatus", () => {
+    rolloverIfNewDay();
+    return {
+      platform: "desktop",
+      os: process.platform,
+      admin: null, // computed lazily below
+      tracking: !!pollTimer,
+      focusMode: state.focusMode,
+      rules: state.rules,
+      usage,
+      blockedToday,
+    };
+  });
 
   ipcMain.handle("blocker:setRules", (_e, rules: BlockRule[]) => {
     state.rules = Array.isArray(rules) ? rules : [];
@@ -635,6 +724,7 @@ export function initAppBlocker() {
           "StudyOS — Website blocking needs permission",
           res.error || "Could not update hosts file.",
         );
+      if (pollTimer) void enforce();
       return res;
     });
   });
@@ -647,9 +737,25 @@ export function initAppBlocker() {
     // user's permanent setting into "off", otherwise Chrome/Edge remain
     // "managed by your organization" after focus mode has ended.
     const sites = await applySiteRules();
-    if (state.focusMode) await applyDnsPolicy(true, false);
-    else if (!dnsPref.disabled) await applyDnsPolicy(false, false);
+    if (state.focusMode) {
+      await applyDnsPolicy(true, false);
+      void enforce();
+    } else if (!dnsPref.disabled) {
+      await applyDnsPolicy(false, false);
+    }
     return { ok: sites.ok, error: sites.error, focusMode: state.focusMode };
+  });
+
+  ipcMain.handle("blocker:resetUsage", async () => {
+    usage = {};
+    blockedToday = 0;
+    usageDate = todayKey();
+    warned.clear();
+    lastBlockedEmit.clear();
+    persist();
+    await applySiteRules();
+    mainWindow()?.webContents.send("blocker:usage", { usage, blockedToday });
+    return { ok: true, usage, blockedToday };
   });
 
   ipcMain.handle("blocker:getDnsBlocker", async () => {

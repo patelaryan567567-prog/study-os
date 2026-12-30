@@ -21,11 +21,17 @@ public class BlockOverlayManager {
     private static WindowManager wm;
 
     public static void show(Context ctx, String name) {
+        show(ctx, name, "limit");
+    }
+
+    public static void show(Context ctx, String name, String reason) {
         if (!Settings.canDrawOverlays(ctx)) return;
         if (activeView != null) return; // already showing a block screen
 
         wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
         if (wm == null) return;
+
+        boolean isFocus = "focus".equals(reason);
 
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -44,15 +50,18 @@ public class BlockOverlayManager {
         });
 
         TextView title = new TextView(ctx);
-        title.setText("Blocked");
+        title.setText(isFocus ? "Focus Mode Active" : "Daily Limit Reached");
         title.setTextColor(Color.WHITE);
         title.setTextSize(28);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
 
         TextView msg = new TextView(ctx);
-        msg.setText("\"" + (name == null ? "this app" : name) + "\" is blocked by StudyOS.\n"
-                + "It unlocks when the daily limit resets or focus mode turns off.");
+        String appLabel = (name == null || name.isEmpty()) ? "this app" : name;
+        String detail = isFocus
+                ? "It unlocks automatically when Focus Mode turns off."
+                : "It unlocks when today's limit resets at midnight.";
+        msg.setText("\"" + appLabel + "\" is blocked by StudyOS.\n" + detail);
         msg.setTextColor(0xFFCCCCCC);
         msg.setTextSize(16);
         msg.setGravity(Gravity.CENTER);

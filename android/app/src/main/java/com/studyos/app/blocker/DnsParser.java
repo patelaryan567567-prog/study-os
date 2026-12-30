@@ -34,6 +34,7 @@ public final class DnsParser {
      * Builds a NXDOMAIN response that echoes the query's question section.
      */
     public static byte[] blockedResponse(byte[] query) {
+        if (query == null || query.length < 17) return new byte[0];
         int questionStart = 12;
         // Find end of the QNAME within the question.
         int pos = questionStart;
@@ -42,6 +43,11 @@ public final class DnsParser {
             int len = query[pos] & 0xFF;
             if (len == 0) {
                 nameEnd = pos + 1;
+                break;
+            }
+            if ((len & 0xC0) == 0xC0) {
+                if (pos + 2 > query.length) return new byte[0];
+                nameEnd = pos + 2;
                 break;
             }
             pos += len + 1;
@@ -55,7 +61,16 @@ public final class DnsParser {
         // Flags: QR=1, opcode=0, AA=1, RD=1, RA=1, RCODE=3 (NXDOMAIN)
         resp[2] = (byte) 0x81;
         resp[3] = (byte) 0x83;
-        // ANCOUNT, NSCOUNT and ARCOUNT are zero: this is a valid NXDOMAIN.
+        // Explicitly set QDCOUNT=1 and zero ANCOUNT, NSCOUNT, ARCOUNT so EDNS0
+        // queries (which carry ARCOUNT=1) receive a valid NXDOMAIN response.
+        resp[4] = 0;
+        resp[5] = 1;
+        resp[6] = 0;
+        resp[7] = 0;
+        resp[8] = 0;
+        resp[9] = 0;
+        resp[10] = 0;
+        resp[11] = 0;
         return resp;
     }
 }

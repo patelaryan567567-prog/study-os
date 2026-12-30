@@ -17,19 +17,40 @@ contextBridge.exposeInMainWorld("electronAPI", {
     getStatus: () => ipcRenderer.invoke("blocker:getStatus"),
     setRules: (rules: unknown[]) => ipcRenderer.invoke("blocker:setRules", rules),
     setFocusMode: (on: boolean) => ipcRenderer.invoke("blocker:setFocusMode", on),
+    resetUsage: () => ipcRenderer.invoke("blocker:resetUsage"),
     checkPermissions: () => ipcRenderer.invoke("blocker:checkPermissions"),
     requestPermissions: () => ipcRenderer.invoke("blocker:requestPermissions"),
     getDnsBlocker: () => ipcRenderer.invoke("blocker:getDnsBlocker"),
     setDnsBlocker: (disabled: boolean) =>
       ipcRenderer.invoke("blocker:setDnsBlocker", disabled),
     listApps: () => ipcRenderer.invoke("blocker:listApps"),
-    onUsage: (cb: (data: { usage: Record<string, number> }) => void) => {
-      const handler = (_e: unknown, data: { usage: Record<string, number> }) => cb(data);
+    onUsage: (
+      cb: (data: { usage: Record<string, number>; blockedToday?: number }) => void,
+    ) => {
+      const handler = (
+        _e: unknown,
+        data: { usage: Record<string, number>; blockedToday?: number },
+      ) => cb(data);
       ipcRenderer.on("blocker:usage", handler);
       return () => ipcRenderer.removeListener("blocker:usage", handler);
     },
-    onBlocked: (cb: (data: { ruleId: string; name: string; reason: string }) => void) => {
-      const handler = (_e: unknown, data: { ruleId: string; name: string; reason: string }) => cb(data);
+    onBlocked: (
+      cb: (data: {
+        ruleId: string;
+        name: string;
+        reason: string;
+        blockedToday?: number;
+      }) => void,
+    ) => {
+      const handler = (
+        _e: unknown,
+        data: {
+          ruleId: string;
+          name: string;
+          reason: string;
+          blockedToday?: number;
+        },
+      ) => cb(data);
       ipcRenderer.on("blocker:blocked", handler);
       return () => ipcRenderer.removeListener("blocker:blocked", handler);
     },

@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import { useAppStore } from "@/store";
 import { useAIChatStore } from "@/store/aiChatStore";
-import { KEY_ROTATION_EVENT } from "@/services/gemini/geminiService";
 import { Button } from "@/components/ui/Button";
 import { EmptyState } from "@/components/ui";
 import { formatTime } from "@/utils";
@@ -165,24 +164,6 @@ export function Topbar({ onMenuClick, dragDisabled = false }: TopbarProps) {
   // The global AI chat store keeps requests running on every page, so the
   // topbar can show a live "AI working" indicator on the logo.
   const aiBusy = useAIChatStore((s) => s.busy);
-  const [aiToast, setAiToast] = useState<string | null>(null);
-  useEffect(() => {
-    // Fires when a rate-limited/invalid key is auto-swapped for another one.
-    const onRotation = (e: Event) => {
-      const d = (e as CustomEvent).detail || {};
-      const from = d.fromMasked
-        ? `API Key ${(d.from ?? 0) + 1} (${d.fromMasked})`
-        : "Your API key";
-      const to = d.toMasked
-        ? `API Key ${(d.to ?? 0) + 1} (${d.toMasked})`
-        : "your next API key";
-      const reason = d.reason === "invalid-key" ? "was rejected" : "hit its rate limit";
-      setAiToast(`${from} ${reason} — switched to ${to}`);
-      window.setTimeout(() => setAiToast(null), 7000);
-    };
-    window.addEventListener(KEY_ROTATION_EVENT, onRotation);
-    return () => window.removeEventListener(KEY_ROTATION_EVENT, onRotation);
-  }, []);
 
   useEffect(() => {
     const refresh = () => setNotifications(collectNotifications());
@@ -795,26 +776,6 @@ export function Topbar({ onMenuClick, dragDisabled = false }: TopbarProps) {
           </div>
         )}
       </div>
-
-      {/* AI key rotation toast — shows on any page when keys auto-switch */}
-      {aiToast && (
-        <div
-          className="fixed left-1/2 z-[95] flex -translate-x-1/2 items-center gap-2 rounded-xl border border-purple-400/30 bg-[rgba(20,16,40,0.95)] px-4 py-2.5 text-xs font-medium text-purple-100 shadow-[0_18px_44px_rgba(0,0,0,0.4)]"
-          style={{
-            top: native
-              ? "max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 84px)"
-              : "84px",
-            backdropFilter: "blur(12px)",
-            WebkitBackdropFilter: "blur(12px)",
-            maxWidth: "min(92vw, 520px)",
-          }}
-          onClick={() => setAiToast(null)}
-          title="Click to dismiss"
-        >
-          <Sparkles size={13} className="shrink-0 text-purple-300" />
-          <span className="truncate">{aiToast}</span>
-        </div>
-      )}
     </header>
   );
 }
